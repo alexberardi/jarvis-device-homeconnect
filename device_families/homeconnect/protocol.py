@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
-from typing import Any
+from typing import Any, AsyncIterator
 
 from jarvis_command_sdk import (
     DeviceControlResult,
@@ -40,6 +41,7 @@ except ImportError:
 
 
 from homeconnect_shared.homeconnect_client import (
+    API_BASE,
     APPLIANCE_TYPE_TO_DOMAIN,
     AUTHORIZE_URL,
     DEFAULT_SCOPES,
@@ -50,6 +52,39 @@ from homeconnect_shared.homeconnect_client import (
 logger = JarvisLogger(service="device.homeconnect")
 
 _storage = JarvisStorage("homeconnect")
+
+# watch_states: the first retry after a drop (doubling to the max), and how often an unset
+# token is looked at again.
+_WATCH_RETRY_SECONDS: float = 5.0
+_WATCH_RETRY_MAX_SECONDS: float = 300.0
+_WATCH_UNCONFIGURED_SECONDS: float = 60.0
+# What get_state reads from a STATUS event. NOTIFY's remaining time and progress are left to
+# the 5-minute reading: each forwarded change costs a get_state (two API calls), and Home
+# Connect allows about 1000 calls a day.
+_WATCHED_KEYS: frozenset[str] = frozenset({
+    "BSH.Common.Status.OperationState",
+    "BSH.Common.Status.DoorState",
+    "BSH.Common.Status.RemoteControlActive",
+    "BSH.Common.Status.RemoteControlStartAllowed",
+    "BSH.Common.Root.ActiveProgram",
+})
+
+
+def _changed_appliance(event: str, data: str, last_id: str) -> str | None:
+    """The haId one server-sent event changes the shown state of, or None."""
+    if event in ("CONNECTED", "DISCONNECTED"):
+        return last_id or None
+    if event not in ("STATUS", "NOTIFY"):  # KEEP-ALIVE, EVENT (alerts), PAIRED, ...
+        return None
+    try:
+        body: Any = json.loads(data)
+    except ValueError:
+        return None
+    items: Any = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not any(isinstance(i, dict) and i.get("key") in _WATCHED_KEYS for i in items):
+        return None
+    return str(body.get("haId") or last_id) or None
+
 
 # Cache: avoid re-authenticating on every call within a single session
 _cached_client: HomeConnectClient | None = None
@@ -243,6 +278,59 @@ Home Connect cloud API.
             _save_refresh_token(values["refresh_token"])
             _invalidate_client()
             logger.info("Home Connect refresh token saved via OAuth flow")
+
+    async def watch_states(self):
+        """Each appliance whose shown state changes, from Home Connect's event stream (SDK
+        0.32.0): a chart records the change at once instead of at the next 5-minute reading.
+        Reconnects after a drop with a growing delay (a refused token is renewed first) and
+        waits out an unset token: it never ends on its own (a watcher that keeps ending marks
+        the package failing)."""
+        delay: float = _WATCH_RETRY_SECONDS
+        while True:
+            if not _get_refresh_token() or not _get_client_id():
+                await asyncio.sleep(_WATCH_UNCONFIGURED_SECONDS)
+                continue
+            try:
+                client = await asyncio.to_thread(_build_client)
+                appliances = await asyncio.to_thread(client.get_appliances)
+                names: dict[str, str] = {
+                    a.ha_id: _slugify(a.name) if a.name else _slugify(a.ha_id) for a in appliances
+                }
+                logger.info("Home Connect watching for changes", appliances=len(names))
+                event, data, last_id = "", "", ""
+                async for line in self._event_lines(client):
+                    delay = _WATCH_RETRY_SECONDS
+                    if line.startswith("event:"):
+                        event = line[len("event:"):].strip()
+                    elif line.startswith("data:"):
+                        data += line[len("data:"):].strip()
+                    elif line.startswith("id:"):
+                        last_id = line[len("id:"):].strip()
+                    elif line == "":  # the end of one event
+                        ha_id = _changed_appliance(event, data, last_id)
+                        if ha_id in names:
+                            yield names[ha_id]
+                        event, data, last_id = "", "", ""
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _invalidate_client()  # an expired or refused token: renewed on the next try
+                logger.warning("Home Connect watch dropped", error=str(e), error_type=type(e).__name__)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _WATCH_RETRY_MAX_SECONDS)
+
+    async def _event_lines(self, client: HomeConnectClient) -> AsyncIterator[str]:
+        """All appliances' server-sent events, line by line, until the stream drops."""
+        import httpx
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=None)) as http:
+            async with http.stream("GET", f"{API_BASE}/homeappliances/events", headers={
+                "Authorization": f"Bearer {client._access_token or ''}",
+                "Accept": "text/event-stream",
+            }) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    yield line
 
     async def discover(self, timeout: float = 10.0) -> list[DiscoveredDevice]:
         if not _get_refresh_token():
